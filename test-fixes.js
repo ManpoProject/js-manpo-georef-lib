@@ -1,7 +1,10 @@
 /**
- * Tests for the two critical bug fixes:
+ * Regression tests for bug fixes, among them:
  *   1. GeometryLib.geoDistancePointToSegmentArc  (undefined R, lat1, lon1)
  *   2. GeometryLib.getSimilarPoint               (undefined rotateSegmentWithMatrix)
+ *   …
+ *   0.2.0: nearestTriangleInTIN, NoTrianglesError, SingularMatrixError rank
+ *          checks, polynomial conditioning, exact dependency versions
  */
 
 import { GeometryLib, Crs } from './index.js'
@@ -335,7 +338,8 @@ console.log('\n═════════════════════�
 console.log(' Tests: TPS kernel (dx*dx+dy*dy)')
 console.log('══════════════════════════════════════════════════')
 
-import { PointGeoreferencer } from './index.js'
+import { PointGeoreferencer, NoTrianglesError, SingularMatrixError, householderLeastSquares } from './index.js'
+import fs from 'node:fs'
 
 // Control points: a simple warping from a unit square to a slightly skewed quad
 const srcPts = [[0, 0], [1, 0], [1, 1], [0, 1], [0.5, 0.5]]
@@ -369,14 +373,6 @@ for (let i = 0; i < dstPts.length; i++) {
   assert('5c: round-trip non-control point — does not return null', back !== null)
   assertPointClose('5c: round-trip non-control point — recovers original', back, p, 1e-6)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Summary
-// ─────────────────────────────────────────────────────────────────────────────
-
-console.log('\n══════════════════════════════════════════════════')
-console.log(` Results: ${passed} passed, ${failed} failed`)
-console.log('══════════════════════════════════════════════════\n')
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 6. trianglesInTIN — loop condition i < len (was i < len - 2)
@@ -512,6 +508,265 @@ console.log('══════════════════════�
   const [i, j] = GeometryLib.farthestTwoPoints(pts, Crs.Simple)
   assert('P1c: indices are distinct', i !== j)
   assert('P1c: indices are in range', i >= 0 && i < 4 && j >= 0 && j < 4)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0.2.0 fixes (found while porting to Swift; see CHANGELOG)
+// ─────────────────────────────────────────────────────────────────────────────
+
+function thrown (fn) {
+  try { fn(); return null } catch (e) { return e }
+}
+
+function assertThrows (description, fn, ErrorClass, check = () => true) {
+  const e = thrown(fn)
+  assert(`${description} (got ${e === null ? 'no error' : `${e.name}: ${e.message}`})`,
+    e instanceof ErrorClass && check(e))
+}
+
+console.log('\n══════════════════════════════════════════════════')
+console.log(' Tests: nearestTriangleInTIN (0.2.0 item 1)')
+console.log('══════════════════════════════════════════════════')
+
+// --- Test N1: returns a triangle index, the same one nearestTriangleIndex returns ---
+// (0.1.7 always threw a TypeError)
+{
+  const pts = [[0, 0], [10, 0], [10, 10], [0, 10], [4, 6]]
+  const tin = GeometryLib.generateTIN(pts)
+  const tris = GeometryLib.trianglesInTIN(tin)
+  for (const crs of [Crs.Simple, Crs.Geographic]) {
+    const label = crs === Crs.Simple ? 'Simple' : 'Geographic'
+    for (const p of [[1, 1], [9, 2], [5, 9], [-3, 5], [20, 20]]) {
+      let idx = null
+      const e = thrown(() => { idx = GeometryLib.nearestTriangleInTIN(p, tin, crs) })
+      assert(`N1: ${label} [${p}] — no throw, integer index in range${e ? ` (threw ${e.name})` : ''}`,
+        e === null && Number.isInteger(idx) && idx >= 0 && idx < tris.length)
+      assert(`N1: ${label} [${p}] — matches nearestTriangleIndex`,
+        e === null && idx === GeometryLib.nearestTriangleIndex(p, tris, GeometryLib.pointsInTIN(tin), crs))
+    }
+  }
+}
+
+// --- Test N2: a point at a triangle's centroid picks that triangle ---
+{
+  const pts = [[0, 0], [10, 0], [10, 10], [0, 10], [4, 6]]
+  const tin = GeometryLib.generateTIN(pts)
+  const tris = GeometryLib.trianglesInTIN(tin)
+  tris.forEach((tri, i) => {
+    const c = GeometryLib.triangleCentroid(tri.map(k => pts[k]))
+    assert(`N2: centroid of triangle ${i} → ${i}`, GeometryLib.nearestTriangleInTIN(c, tin, Crs.Simple) === i)
+  })
+}
+
+console.log('\n══════════════════════════════════════════════════')
+console.log(' Tests: empty triangulations → NoTrianglesError (0.2.0 item 2)')
+console.log('══════════════════════════════════════════════════')
+
+const collinear1 = [[0, 0], [1, 1], [2, 2], [3, 3]]
+const collinear2 = [[0, 0], [10, 10], [20, 20], [30, 30]]
+
+// --- Test E1: collinear control points (0.1.7 threw TypeError everywhere) ---
+{
+  const g = new PointGeoreferencer(collinear1, collinear2, Crs.Simple, Crs.Simple)
+  assert('E1: precompute() does not throw (the error is deferred to the transform call)', thrown(() => g.precompute()) === null)
+  const isTIN = e => e.name === 'NoTrianglesError' && e.method === 'TIN' && e.actual === 4
+  const isTC = e => e.method === 'TriangleContains' && e.actual === 4
+  assertThrows('E1: georefAffineWithTIN', () => g.georefAffineWithTIN([1, 0]), NoTrianglesError, isTIN)
+  assertThrows('E1: georefInverseAffineWithTIN', () => g.georefInverseAffineWithTIN([1, 0]), NoTrianglesError, isTIN)
+  assertThrows('E1: georefAffineWithTIN, handle_exception=false', () => g.georefAffineWithTIN([1, 0], null, false), NoTrianglesError, isTIN)
+  assertThrows('E1: georefAffineWithTIN, batch', () => g.georefAffineWithTIN([[1, 0], [2, 1]], {}), NoTrianglesError, isTIN)
+  assertThrows('E1: georefAffineWithTINFallbackTPS', () => g.georefAffineWithTINFallbackTPS([1, 0]), NoTrianglesError, isTIN)
+  assertThrows('E1: georefInverseAffineWithTINFallbackTPS', () => g.georefInverseAffineWithTINFallbackTPS([1, 0]), NoTrianglesError, isTIN)
+  assertThrows('E1: georefAffineWithTriangleContains', () => g.georefAffineWithTriangleContains([1, 0]), NoTrianglesError, isTC)
+  assertThrows('E1: georefInverseAffineWithTriangleContains', () => g.georefInverseAffineWithTriangleContains([1, 0]), NoTrianglesError, isTC)
+  assert('E1: null input still returns null', g.georefAffineWithTIN(null) === null)
+}
+
+// --- Test E2: fewer than three points, and coincident points ---
+{
+  for (const [label, a, b] of [
+    ['two points', [[0, 0], [1, 0]], [[0, 0], [1, 0]]],
+    ['three coincident points', [[5, 5], [5, 5], [5, 5]], [[1, 1], [1, 1], [1, 1]]]
+  ]) {
+    const g = new PointGeoreferencer(a, b, Crs.Simple, Crs.Simple)
+    assertThrows(`E2: ${label} — TIN`, () => g.georefAffineWithTIN([0, 0]), NoTrianglesError, e => e.actual === a.length)
+    assertThrows(`E2: ${label} — triangle-contains`, () => g.georefAffineWithTriangleContains([0, 0]), NoTrianglesError)
+  }
+}
+
+// --- Test E3: duplicated control point — TIN works, forward triangle-contains has no triangle ---
+const dupSrc = [[0, 0], [100, 0], [100, 100], [0, 100], [50, 50], [50, 50]]
+const dupDst = [[10, 5], [110, 8], [105, 112], [3, 98], [55, 52], [56, 51]]
+{
+  const g = new PointGeoreferencer(dupSrc, dupDst, Crs.Simple, Crs.Simple)
+  const r = g.georefAffineWithTIN([30, 20])
+  assert('E3: TIN still works', Array.isArray(r) && r.every(Number.isFinite))
+  assertThrows('E3: forward triangle-contains', () => g.georefAffineWithTriangleContains([30, 20]), NoTrianglesError,
+    e => e.method === 'TriangleContains' && e.actual === 6)
+  assert('E3: inverse triangle-contains (target points distinct) still works',
+    g.georefInverseAffineWithTriangleContains([30, 20]).every(Number.isFinite))
+}
+
+// --- Test E4: handle_exception no longer has any effect ---
+{
+  const a = [[0, 0], [10, 0], [10, 10], [0, 10], [4, 6]]
+  const b = [[0, 0], [20, 1], [21, 19], [1, 22], [9, 11]]
+  const g = new PointGeoreferencer(a, b, Crs.Simple, Crs.Simple)
+  for (const p of [[3, 3], [-5, 4], [30, 30]]) {
+    const e1 = {}; const e2 = {}
+    const r1 = g.georefAffineWithTIN(p, e1, true)
+    const r2 = g.georefAffineWithTIN(p, e2, false)
+    assert(`E4: [${p}] forward identical for handle_exception true/false`, JSON.stringify([r1, e1]) === JSON.stringify([r2, e2]))
+    const i1 = g.georefInverseAffineWithTIN(p, null, true)
+    const i2 = g.georefInverseAffineWithTIN(p, null, false)
+    assert(`E4: [${p}] inverse identical for handle_exception true/false`, JSON.stringify(i1) === JSON.stringify(i2))
+  }
+}
+
+// --- Test E5: GeometryLib helpers on an empty triangle list ---
+{
+  assertThrows('E5: georefTriangleForPoint([])', () => GeometryLib.georefTriangleForPoint([], [[0, 0]], [], [0, 0], Crs.Simple), NoTrianglesError)
+  assertThrows('E5: nearestTriangleIndex([])', () => GeometryLib.nearestTriangleIndex([0, 0], [], [[0, 0], [1, 1]], Crs.Simple), NoTrianglesError)
+  assertThrows('E5: nearestTriangleInTIN on a collinear TIN', () => GeometryLib.nearestTriangleInTIN([0, 0], GeometryLib.generateTIN(collinear1), Crs.Simple), NoTrianglesError)
+}
+
+console.log('\n══════════════════════════════════════════════════')
+console.log(' Tests: singular systems → SingularMatrixError (0.2.0 item 3)')
+console.log('══════════════════════════════════════════════════')
+
+// --- Test S1: TPS on collinear points (0.1.7 silently returned (x, y) → (10x, 10x)) ---
+{
+  const g = new PointGeoreferencer(collinear1, collinear2, Crs.Simple, Crs.Simple)
+  assertThrows('S1: forward TPS', () => g.georefTPS([5, 1]), SingularMatrixError, e => e.method === 'TPS')
+  assertThrows('S1: inverse TPS', () => g.georefInverseTPS([5, 1]), SingularMatrixError, e => e.method === 'TPS')
+  assertThrows('S1: polynomial order 1', () => g.georefPolynomial([5, 1], 1), SingularMatrixError, e => e.method === 'Polynomial(order=1)')
+}
+
+// --- Test S2: collinear at other scales and offsets ---
+// Steps are powers of two so the points are exactly collinear after rounding: with, e.g., a 1e-3
+// step at lon 140 the rounded inputs are off the line by ~1e-12 relative, which is genuine (if
+// tiny) information above the n·ε tolerance, not a rank deficiency.
+{
+  const line = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  for (const [s, ox, oy] of [[2 ** -10, 140, 35], [1, 0, 0], [1024, 0, 0], [2 ** 20, 5e5, 4e6]]) {
+    const a = line.map(t => [ox + t * s, oy + 0.5 * t * s])
+    const b = line.map(t => [t * 7, t * 3])
+    const g = new PointGeoreferencer(a, b, Crs.Simple, Crs.Simple)
+    assertThrows(`S2: scale ${s} — TPS`, () => g.georefTPS(a[0]), SingularMatrixError)
+    for (const o of [1, 2, 3]) {
+      assertThrows(`S2: scale ${s} — polynomial order ${o}`, () => g.georefPolynomial(a[0], o), SingularMatrixError)
+    }
+  }
+}
+
+// --- Test S3: a duplicated source point makes the order-2 design matrix rank 5 ---
+{
+  const g = new PointGeoreferencer(dupSrc, dupDst, Crs.Simple, Crs.Simple)
+  assertThrows('S3: polynomial order 2', () => g.georefPolynomial([30, 20], 2), SingularMatrixError)
+  assertThrows('S3: TPS (duplicate point)', () => g.georefTPS([30, 20]), SingularMatrixError)
+  assert('S3: inverse order 2 (target points distinct) still fits', g.georefInversePolynomial([30, 20], 2).every(Number.isFinite))
+}
+
+// --- Test S4: well-posed configurations are accepted at every scale ---
+{
+  const base = [[0, 0], [1, 0.1], [0.2, 1], [1.1, 1.2], [0.5, 0.4], [0.8, 0.7], [0.3, 0.6], [0.9, 0.2], [0.1, 0.9], [0.6, 1.0]]
+  for (const [s, ox, oy] of [[1e-4, 140, 35], [1e-2, 140, 35], [1, 0, 0], [1e3, 0, 0], [1e6, 5e5, 4e6], [1e9, 0, 0]]) {
+    const a = base.map(([x, y]) => [ox + x * s, oy + y * s])
+    const b = base.map(([x, y]) => [500 * x + 3 * y, 480 * y - x])
+    const g = new PointGeoreferencer(a, b, Crs.Simple, Crs.Simple)
+    const e = thrown(() => {
+      for (let i = 0; i < a.length; i++) {
+        const r = g.georefTPS(a[i])
+        if (Math.abs(r[0] - b[i][0]) > 1e-3 || Math.abs(r[1] - b[i][1]) > 1e-3) throw new Error(`TPS misses control point ${i}: ${r}`)
+      }
+      for (const o of [1, 2, 3]) g.georefPolynomial(a[0], o)
+    })
+    assert(`S4: scale ${s} — TPS interpolates, polynomials 1–3 fit${e ? ` (threw ${e.name}: ${e.message})` : ''}`, e === null)
+  }
+}
+
+console.log('\n══════════════════════════════════════════════════')
+console.log(' Tests: polynomial conditioning (0.2.0 item 4)')
+console.log('══════════════════════════════════════════════════')
+
+// --- Test P1: targets generated by a known polynomial of lon/lat are reproduced ---
+// 0.1.7 solved uncentred normal equations and missed orders 2–3 by up to ~100%.
+{
+  const src = []
+  for (let i = 0; i < 6; i++) for (let j = 0; j < 5; j++) src.push([139.5 + 0.11 * i + 0.013 * j * j, 35.4 + 0.09 * j + 0.007 * i * i])
+  const f = {
+    1: ([x, y]) => [3000 * (x - 139.8) - 50 * (y - 35.6) + 1000, -40 * (x - 139.8) - 3500 * (y - 35.6) + 800],
+    2: ([x, y]) => { const u = x - 139.8, v = y - 35.6; return [3000 * u + 1200 * u * v + 900 * u * u + 1000, -3500 * v - 700 * v * v + 300 * u * u + 800] },
+    3: ([x, y]) => { const u = x - 139.8, v = y - 35.6; return [3000 * u + 1200 * u * v + 900 * u * u + 400 * u * u * u - 250 * u * v * v + 1000, -3500 * v - 700 * v * v + 300 * u * u * v + 150 * v * v * v + 800] }
+  }
+  const queries = [[139.55, 35.45], [139.9, 35.7], [140.0, 35.75], [139.7, 35.5]]
+  for (const o of [1, 2, 3]) {
+    const g = new PointGeoreferencer(src, src.map(f[o]), Crs.Geographic, Crs.Simple)
+    let worst = 0
+    for (const q of queries) {
+      const r = g.georefPolynomial(q, o); const e = f[o](q)
+      worst = Math.max(worst, Math.abs(r[0] - e[0]), Math.abs(r[1] - e[1]))
+    }
+    assert(`P1: order ${o} recovers an exact lon/lat polynomial (worst error ${worst.toExponential(2)} px)`, worst < 1e-8)
+  }
+}
+
+// --- Test P2: results are invariant (to rounding) under a translation of the source CRS ---
+{
+  const src = [[0, 0], [1, 0.2], [0.1, 1], [1, 1], [0.5, 0.5], [0.3, 0.8], [0.8, 0.3], [0.2, 0.4], [0.7, 0.9], [0.4, 0.1], [0.9, 0.6], [0.6, 0.7]]
+  const dst = src.map(([x, y]) => [100 * x + 7 * Math.sin(3 * y), 90 * y + 5 * Math.cos(2 * x)])
+  for (const o of [1, 2, 3]) {
+    const g0 = new PointGeoreferencer(src, dst, Crs.Simple, Crs.Simple)
+    const g1 = new PointGeoreferencer(src.map(([x, y]) => [x + 1e5, y - 3e4]), dst, Crs.Simple, Crs.Simple)
+    const r0 = g0.georefPolynomial([0.45, 0.55], o)
+    const r1 = g1.georefPolynomial([0.45 + 1e5, 0.55 - 3e4], o)
+    const d = Math.max(Math.abs(r0[0] - r1[0]), Math.abs(r0[1] - r1[1]))
+    assert(`P2: order ${o} translation-invariant (Δ = ${d.toExponential(2)})`, d < 1e-6)
+  }
+}
+
+// --- Test P3: coefficients carry their normalisation; legacy (raw) coefficients still apply ---
+{
+  const src = [[0, 0], [10, 0], [0, 10], [10, 10]]
+  const dst = src.map(([x, y]) => [2 * x + 3, 4 * y - 1])
+  const g = new PointGeoreferencer(src, dst, Crs.Simple, Crs.Simple)
+  g.georefPolynomial([1, 1], 1)
+  const c = g.params.forward.poly[1]
+  assert('P3: fitted coefficients store center and scale', Array.isArray(c.center) && Array.isArray(c.scale))
+  assertPointClose('P3: center = mean, scale = max |deviation|', [c.center[0], c.scale[0]], [5, 5], 0)
+  const legacy = new PointGeoreferencer(src, dst, Crs.Simple, Crs.Simple,
+    { forward: { poly: { 1: { x: [3, 2, 0], y: [-1, 0, 4] } } } })
+  assertPointClose('P3: legacy raw coefficients from params still apply to raw coordinates',
+    legacy.georefPolynomial([7, 2], 1), [17, 7], 0)
+}
+
+// --- Test P4: householderLeastSquares on a hand-solved system ---
+{
+  // Fit y = a + b·t to (0,1), (1,3), (2,5), (3,7.5): least squares gives a = 0.9, b = 2.15
+  const A = [[1, 0], [1, 1], [1, 2], [1, 3]]
+  const b = [1, 3, 5, 7.5]
+  const { solutions, diagR } = householderLeastSquares(A, [b])
+  assertPointClose('P4: QR least squares a, b', solutions[0], [0.9, 2.15], 1e-13)
+  assert('P4: A and rhs untouched', A[1][1] === 1 && A[3][1] === 3 && b[3] === 7.5)
+  assert('P4: |diag(R)| = [2, √5]', Math.abs(Math.abs(diagR[0]) - 2) < 1e-15 && Math.abs(Math.abs(diagR[1]) - Math.sqrt(5)) < 1e-14)
+}
+
+console.log('\n══════════════════════════════════════════════════')
+console.log(' Tests: exact dependency versions (0.2.0 item 5)')
+console.log('══════════════════════════════════════════════════')
+
+{
+  const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url)))
+  for (const name of ['delaunator', 'mathjs', 'geographiclib-geodesic', 'robust-predicates']) {
+    const v = pkg.dependencies[name]
+    assert(`D1: ${name} pinned to an exact version (${v})`, typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v))
+  }
+  const lock = JSON.parse(fs.readFileSync(new URL('./package-lock.json', import.meta.url)))
+  for (const [name, v] of Object.entries(pkg.dependencies)) {
+    if (!/^\d+\.\d+\.\d+$/.test(v)) continue
+    const installed = lock.packages[`node_modules/${name}`]?.version
+    assert(`D1: lockfile ${name} = package.json (${installed})`, installed === v)
+  }
 }
 
 console.log('\n══════════════════════════════════════════════════')
