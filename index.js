@@ -75,22 +75,37 @@ export class NoTrianglesError extends Error {
 }
 
 /**
+ * How many units of input rounding a deviation must exceed to count as information (since 0.2.1).
+ *
+ * A coordinate x is stored with an error of up to EPSILON·|x| / 2, so control points that are
+ * collinear, coincident or on one conic "in decimal" come out of parsing off by about EPSILON·M,
+ * where M is the largest |coordinate|. A deviation of that size is rounding, not geometry. Every
+ * degeneracy test (TIN triangles, polynomial and TPS rank checks) therefore treats deviations up to
+ * ROUNDING_NOISE_FACTOR·EPSILON·M as zero. Measured over thousands of rounded collinear sets, the
+ * rounding alone never exceeded 0.85·EPSILON·M in any test, so 4 leaves a margin of about 5 while
+ * still accepting any configuration whose deviation is a few ulps of its coordinates or more.
+ */
+const ROUNDING_NOISE_FACTOR = 4
+
+/**
  * Relative tolerance used to declare a factorised system rank-deficient: a pivot
- * (LU diagonal for TPS, R diagonal for the polynomial QR) is treated as zero when
- * |pivot| <= max(rows, cols) * EPSILON * max|pivot|. This is the numpy/LAPACK
- * `matrix_rank` default applied to the factor's diagonal. It is scale-independent,
- * unlike mathjs's absolute 1e-15 zero test.
+ * (R diagonal for the polynomial QR, LU diagonal for the TPS guard) is treated as zero when
+ * |pivot| <= max(dim·EPSILON, ROUNDING_NOISE_FACTOR·noise) · max|pivot|.
+ * The first term is the numpy/LAPACK `matrix_rank` default (rounding in the factorisation);
+ * the second covers rounding of the inputs: `noise` is the size of one input ulp in the
+ * normalised coordinates the system was built from (see `PointGeoreferencer#_normalisation`).
  * @param {number[]} pivots diagonal of the triangular factor
  * @param {number} dim max(rows, cols) of the system
+ * @param {number} [noise=0] relative input rounding, EPSILON·M/scale
  * @returns {string|null} a description of the failing pivot, or null if the system is full rank
  */
-function rankDeficiency (pivots, dim) {
+function rankDeficiency (pivots, dim, noise = 0) {
   let maxAbs = 0
   for (let i = 0; i < pivots.length; i++) {
     const a = Math.abs(pivots[i])
     if (a > maxAbs) maxAbs = a
   }
-  const tol = dim * Number.EPSILON * maxAbs
+  const tol = Math.max(dim * Number.EPSILON, ROUNDING_NOISE_FACTOR * noise) * maxAbs
   for (let i = 0; i < pivots.length; i++) {
     // `!(a > tol)` also catches NaN
     if (!(Math.abs(pivots[i]) > tol)) {
@@ -1099,6 +1114,32 @@ export class GeometryLib {
    * @param {number[]} p the point p [x, y]
    * @returns {boolean} true if p is inside abc, false if not
    */
+  /**
+   * @summary Whether a triangle is too thin to define an affine transform (since 0.2.1).
+   *
+   * A triangle is degenerate when its height is within input rounding of zero:
+   * |(b − a) × (c − a)| / L ≤ ROUNDING_NOISE_FACTOR · EPSILON · M, where L is its longest edge and
+   * M the largest |coordinate| of its vertices. Delaunator triangulates the points exactly as stored,
+   * so control points that are collinear in decimal produce slivers whose shape is pure rounding
+   * noise; an affine transform fitted to one maps even its own vertices wildly wrong.
+   *
+   * Exact procedure (for ports): cross = (b0 − a0)·(c1 − a1) − (b1 − a1)·(c0 − a0);
+   * each edge length is Math.sqrt(dx·dx + dy·dy) for ab, bc, ca; L is their maximum;
+   * M = max of the six |coordinates|; degenerate iff !(|cross| > 4·EPSILON·M·L).
+   * @param {number[]} a first vertex [x, y]
+   * @param {number[]} b second vertex
+   * @param {number[]} c third vertex
+   * @returns {boolean}
+   */
+  static isTriangleDegenerate (a, b, c) {
+    const cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    const edge = (u, v) => { const dx = u[0] - v[0], dy = u[1] - v[1]; return Math.sqrt(dx * dx + dy * dy) }
+    const L = Math.max(edge(a, b), edge(b, c), edge(c, a))
+    const M = Math.max(Math.abs(a[0]), Math.abs(a[1]), Math.abs(b[0]), Math.abs(b[1]), Math.abs(c[0]), Math.abs(c[1]))
+    // `!(x > tol)` also catches NaN and L = 0
+    return !(Math.abs(cross) > ROUNDING_NOISE_FACTOR * Number.EPSILON * M * L)
+  }
+
   static isTriangleContainsPoint (a, b, c, p) {
     return this.isPointInTriangle(a, b, c, p)
   }
@@ -1217,6 +1258,7 @@ export class PointGeoreferencer {
     this.georefTIN1 = null;
     this.georefTIN1Vertices = null;
     this.georefTIN1Triangles = null;
+    this.georefTIN1DegenerateTriangles = null;
     this.georefTIN1Centroids = null;
     this.tin1AffineParams = null;
     /** @type {Set<number>} indices of forward TIN triangles whose affine transform flips orientation */
@@ -1297,9 +1339,26 @@ export class PointGeoreferencer {
     if (this.params.forward.tin) return;
     this.georefTIN1 = GeometryLib.generateTIN(this.ctrlPts1);
     this.georefTIN1Vertices = GeometryLib.pointsInTIN(this.georefTIN1);
-    this.georefTIN1Triangles = GeometryLib.trianglesInTIN(this.georefTIN1);
+    // Triangles too thin to carry an affine transform in either CRS are left out of the TIN
+    // (both directions share one triangle list, so round trips use the same triangles).
+    // See GeometryLib.isTriangleDegenerate.
+    const usable = []
+    const degenerate = []
+    for (const tri of GeometryLib.trianglesInTIN(this.georefTIN1)) {
+      const bad = GeometryLib.isTriangleDegenerate(this.ctrlPts1[tri[0]], this.ctrlPts1[tri[1]], this.ctrlPts1[tri[2]]) ||
+        GeometryLib.isTriangleDegenerate(this.ctrlPts2[tri[0]], this.ctrlPts2[tri[1]], this.ctrlPts2[tri[2]])
+      ;(bad ? degenerate : usable).push(tri)
+    }
+    this.georefTIN1Triangles = usable;
+    /** @type {number[][]} Delaunay triangles dropped as degenerate (diagnostic) */
+    this.georefTIN1DegenerateTriangles = degenerate;
     this.georefTIN1Centroids = GeometryLib.centroidsOfTriangles(this.georefTIN1Triangles, this.georefTIN1Vertices);
-    this.tin1AffineParams = GeometryLib.affineParamsOfTIN(this.georefTIN1, this.ctrlPts2);
+    try {
+      this.tin1AffineParams = GeometryLib.affineParamsOfTriangles(this.georefTIN1Triangles, this.ctrlPts1, this.ctrlPts2);
+    } catch (e) {
+      // Not expected once degenerate triangles are dropped; report it typed rather than as a mathjs Error.
+      throw new SingularMatrixError('TIN', e.message)
+    }
     // Detect triangles where the affine mapping flips orientation (signed area changes sign)
     this.georefTIN1FlippedIndices = GeometryLib.flippedTriangleIndices(
       this.georefTIN1Triangles, this.georefTIN1Vertices, this.ctrlPts2
@@ -1335,9 +1394,13 @@ export class PointGeoreferencer {
     this.georefTIN2Vertices = this.ctrlPts2;
     this.georefTIN2Centroids = GeometryLib.centroidsOfTriangles(this.georefTIN2Triangles, this.ctrlPts2);
     // Affine params go from ctrlPts2 → ctrlPts1 (inverse direction).
-    this.tin2AffineParams = GeometryLib.affineParamsOfTriangles(
-      this.georefTIN2Triangles, this.ctrlPts2, this.ctrlPts1
-    );
+    try {
+      this.tin2AffineParams = GeometryLib.affineParamsOfTriangles(
+        this.georefTIN2Triangles, this.ctrlPts2, this.ctrlPts1
+      );
+    } catch (e) {
+      throw new SingularMatrixError('TIN', e.message)
+    }
     // Flipped indices are the same as forward (same triangles, same vertex pairs).
     this.georefTIN2FlippedIndices = this.georefTIN1FlippedIndices;
     this.georefTIN2OrientationOutliers = this.georefTIN1OrientationOutliers;
@@ -1416,7 +1479,9 @@ export class PointGeoreferencer {
    * 2. Each source point becomes u = (sx − center[0]) / scale[0], v = (sy − center[1]) / scale[1],
    *    and its design row is the usual monomial vector of (u, v) (see {@link PointGeoreferencer#_polynomialTerms}).
    * 3. {@link householderLeastSquares} solves A·c ≈ bx and A·c ≈ by together.
-   * 4. If any |R_kk| ≤ max(m, N)·ε·max|R_jj| the fit throws `SingularMatrixError`.
+   * 4. If any |R_kk| ≤ max(max(m, N)·ε, 4·noise)·max|R_jj| the fit throws `SingularMatrixError`, where
+   *    noise = max over k of ε·max_i|source_i[k]| / scale[k] is one input ulp in normalised units
+   *    (see `ROUNDING_NOISE_FACTOR`; the noise term is new in 0.2.1).
    *
    * @returns {{x: number[], y: number[], center: number[], scale: number[]}} coefficients in the
    *   normalised coordinates, plus the normalisation that {@link PointGeoreferencer#_applyPolynomial} must apply
@@ -1435,19 +1500,7 @@ export class PointGeoreferencer {
     }
 
     // 1. normalisation
-    const center = [0, 0];
-    const scale = [0, 0];
-    for (let k = 0; k < 2; k++) {
-      let sum = 0;
-      for (let i = 0; i < n; i++) sum += sourcePoints[i][k];
-      center[k] = sum / n;
-      let maxDev = 0;
-      for (let i = 0; i < n; i++) {
-        const d = Math.abs(sourcePoints[i][k] - center[k]);
-        if (d > maxDev) maxDev = d;
-      }
-      scale[k] = maxDev > 0 ? maxDev : 1;
-    }
+    const { center, scale, noise } = this._normalisation(sourcePoints);
 
     // 2. design matrix in normalised coordinates
     const A = sourcePoints.map(([sx, sy]) =>
@@ -1457,11 +1510,43 @@ export class PointGeoreferencer {
 
     // 3–4. QR solve with rank check
     const { solutions, diagR } = householderLeastSquares(A, [bx, by]);
-    const deficiency = rankDeficiency(diagR, Math.max(n, A[0].length));
+    const deficiency = rankDeficiency(diagR, Math.max(n, A[0].length), noise);
     if (deficiency !== null) {
       throw new SingularMatrixError(`Polynomial(order=${order})`, deficiency)
     }
     return { x: solutions[0], y: solutions[1], center, scale };
+  }
+
+  /**
+   * @private
+   * Per-axis normalisation shared by the polynomial fit and the TPS collinearity check.
+   * center[k] = (left-to-right sum of p[k]) / n; scale[k] = max |p[k] − center[k]| (1 if 0);
+   * noise = max over k of EPSILON · max|p[k]| / scale[k], the size of one input ulp after normalising.
+   * @param {number[][]} points
+   * @returns {{center: number[], scale: number[], noise: number}}
+   */
+  _normalisation (points) {
+    const n = points.length;
+    const center = [0, 0];
+    const scale = [0, 0];
+    let noise = 0;
+    for (let k = 0; k < 2; k++) {
+      let sum = 0;
+      for (let i = 0; i < n; i++) sum += points[i][k];
+      center[k] = sum / n;
+      let maxDev = 0;
+      let maxAbs = 0;
+      for (let i = 0; i < n; i++) {
+        const d = Math.abs(points[i][k] - center[k]);
+        if (d > maxDev) maxDev = d;
+        const a = Math.abs(points[i][k]);
+        if (a > maxAbs) maxAbs = a;
+      }
+      scale[k] = maxDev > 0 ? maxDev : 1;
+      const nk = Number.EPSILON * maxAbs / scale[k];
+      if (nk > noise) noise = nk;
+    }
+    return { center, scale, noise };
   }
 
   /**
@@ -1504,25 +1589,52 @@ export class PointGeoreferencer {
 
   /**
    * @private
-   * Rank check for the TPS system, run on a normalised copy of the source points.
+   * Rank check for the TPS system.
    *
-   * The TPS matrix [[K, P], [Pᵀ, 0]] mixes blocks of very different magnitude (kernel entries grow
-   * like s²·log s² with the point spread s, the affine block holds 1 and the raw coordinates), so
-   * no pivot tolerance on the raw matrix is scale-independent. The rank of the system is unchanged
-   * by translating the points and scaling them uniformly, so the check runs on points centred on
-   * their mean and divided by their largest |deviation| over both axes, where the blocks are of
-   * comparable size. The solve itself still uses the original matrix, so TPS outputs are unchanged.
+   * The TPS system is nonsingular exactly when the control points are pairwise distinct and not all
+   * collinear. Since 0.2.1 both conditions are tested geometrically, with the same input-rounding
+   * allowance as every other degeneracy test (see `ROUNDING_NOISE_FACTOR`). A pivot test on the TPS
+   * matrix cannot apply that allowance consistently, because its pivots respond to a deviation
+   * roughly quadratically (through the r²·log r² kernel) rather than linearly. Exact procedure (for ports):
    *
-   * Exact procedure (for ports): center[k] = (left-to-right sum of p[k]) / n; scale = max over all
-   * points and both axes of |p[k] − center[k]| (1 if that is 0); q = (p − center) / scale per axis;
-   * build M from q exactly as {@link PointGeoreferencer#_calculateTPSCoefficients} does; factorise
-   * it with mathjs `lup`; pass diag(U) to `rankDeficiency` with dimension n + 3.
+   * 1. Coincidence: for i < j (row-major), points i and j coincide if
+   *    !(Math.sqrt(dx·dx + dy·dy) > 4·EPSILON·M), M = max of the four |coordinates| of the pair.
+   * 2. Collinearity: the order-1 polynomial rank check (`_normalisation`, design rows [1, u, v],
+   *    `householderLeastSquares` with no right-hand side, `rankDeficiency(diagR, max(n, 3), noise)`).
+   * 3. Guard, unchanged from 0.2.0: build the TPS matrix from the points centred on their mean and
+   *    divided by their largest deviation over both axes (1 if 0), factorise it with mathjs `lup`,
+   *    and pass diag(U) to `rankDeficiency` with dimension n + 3 and no noise term.
+   *
+   * The solve itself uses the original matrix, so TPS outputs are unchanged.
    *
    * @param {number[][]} sourcePoints
-   * @returns {string|null} a description of the failing pivot, or null if the system is full rank
+   * @returns {string|null} a description of the degeneracy, or null if the system is full rank
    */
   _tpsRankDeficiency (sourcePoints) {
     const n = sourcePoints.length
+
+    // 1. coincident points
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = sourcePoints[i], b = sourcePoints[j]
+        const dx = a[0] - b[0], dy = a[1] - b[1]
+        const M = Math.max(Math.abs(a[0]), Math.abs(a[1]), Math.abs(b[0]), Math.abs(b[1]))
+        if (!(Math.sqrt(dx * dx + dy * dy) > ROUNDING_NOISE_FACTOR * Number.EPSILON * M)) {
+          return `control points ${i} and ${j} coincide`
+        }
+      }
+    }
+
+    // 2. all points collinear
+    {
+      const { center, scale, noise } = this._normalisation(sourcePoints)
+      const A = sourcePoints.map(([x, y]) => this._polynomialTerms((x - center[0]) / scale[0], (y - center[1]) / scale[1], 1))
+      const { diagR } = householderLeastSquares(A, [])
+      const collinear = rankDeficiency(diagR, Math.max(n, 3), noise)
+      if (collinear !== null) return `control points are collinear (${collinear})`
+    }
+
+    // 3. guard on the normalised TPS matrix
     const center = [0, 0]
     for (let k = 0; k < 2; k++) {
       let sum = 0

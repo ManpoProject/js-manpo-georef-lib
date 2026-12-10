@@ -25,6 +25,12 @@ When a coordinate is supplied to `georefAffineWithTIN`:
 
 Because JavaScript utilizes powerful JIT (Just-In-Time) compilation execution, iterating rigorously through simple arrays and bounds-checks runs extremely efficiently without requiring specialized spatial boundary trees for localized scales.
 
+### Degenerate triangles
+
+Delaunator triangulates the control points exactly as stored. Points that are collinear in decimal — a straight road digitised at even steps, say — are off the line by a few ulps once parsed, and Delaunator then builds sliver triangles out of that rounding noise. An affine transform fitted to a sliver is meaningless: in 0.2.0 such a TIN mapped its own control points hundreds of pixels wrong.
+
+Since 0.2.1 every Delaunay triangle whose height is within input rounding in **either** CRS is dropped (`GeometryLib.isTriangleDegenerate`: |(b − a) × (c − a)| / longest edge ≤ 4·ε·max|coordinate|). The test uses both CRS because the forward and inverse directions share one triangle list, and the inverse needs a sound triangle in CRS 2. If no triangle survives, the TIN methods throw `NoTrianglesError`. The dropped triangles are kept in `georefTIN1DegenerateTriangles` for diagnostics.
+
 ### Out-of-bounds Extrapolation
 If a point evaluates to be completely outside the Delaunay triangular mesh structure (extrapolation):
 - The library enters fallback tracking by calculating the geometric distance between the point and the centroids of all available triangles.
@@ -75,6 +81,8 @@ The block system $\begin{bmatrix}K & P\\ P^T & 0\end{bmatrix}$ is solved with `m
 
 #### Singularity check
 
+Since 0.2.1 the check is geometric. The TPS system is nonsingular exactly when the control points are pairwise distinct and not all collinear, so these two conditions are tested directly, with the same input-rounding allowance as the TIN and polynomial checks (see *Errors for degenerate input*). Points closer than 4·ε·M coincide, and collinearity is the order-1 polynomial rank check. The pivot check described next was the 0.2.0 mechanism and remains as a guard. On its own it could not apply the allowance consistently, because the TPS pivots respond to a deviation roughly quadratically.
+
 mathjs treats any |x| ≤ 1e-15 as zero, and with a zero right-hand side `lusolve` silently picks 0 for a singular row instead of throwing, so collinear control points used to produce a degenerate fit. Before solving, the library therefore checks the rank explicitly. The raw TPS matrix mixes blocks of very different magnitude: kernel entries grow like s²·log s² with the point spread s, while the affine block holds 1 and the raw coordinates. No pivot tolerance on it is scale-independent. The rank is unchanged by translating the points and scaling them uniformly, so the check factorises a copy built from the points centred on their mean and divided by their largest deviation over both axes. A pivot of that LU is treated as zero when |pivot| ≤ N·ε·max|pivot| (N = n + 3), the numpy/LAPACK `matrix_rank` default. On failure `SingularMatrixError` is thrown. The solve itself still uses the original system, so TPS results are those of earlier versions.
 
 ---
@@ -93,7 +101,7 @@ Monomials of raw longitude/latitude (≈ 140, 35) are nearly linearly dependent:
 The fit now proceeds in two steps:
 
 1. **Normalisation.** Each source axis is centred on its mean and divided by its largest absolute deviation, so the normalised coordinates lie in [−1, 1]. The centre and scale are stored with the coefficients (`{x, y, center, scale}`) and applied again in `_applyPolynomial`. Coefficients without them, from older versions, are applied to raw coordinates.
-2. **Householder QR** (`householderLeastSquares`, plain JavaScript) on the design matrix itself, not on AᵀA. The diagonal of R doubles as the rank check: if any |R_kk| ≤ max(m, N)·ε·max|R_jj|, `SingularMatrixError` is thrown.
+2. **Householder QR** (`householderLeastSquares`, plain JavaScript) on the design matrix itself, not on AᵀA. The diagonal of R doubles as the rank check: if any |R_kk| ≤ max(max(m, N)·ε, 4·noise)·max|R_jj|, `SingularMatrixError` is thrown. `noise` (since 0.2.1) is one input ulp in the normalised coordinates, ε·max|x_k| / scale_k, largest over the two axes.
 
 The exact operation order of both steps is documented in `index.js`, because the Python and Swift ports reproduce it bit for bit.
 
@@ -107,7 +115,9 @@ The exact operation order of both steps is documented in `index.js`, because the
 | Rank-deficient TPS or polynomial system (collinear points, duplicates) | `SingularMatrixError` |
 | No usable triangle for TIN or triangle-contains | `NoTrianglesError` |
 
-Delaunator returns no triangles for fewer than 3 points or for collinear/coincident points. Triangle-contains additionally rejects every candidate triangle that contains another control point, so a duplicated control point empties it even when the TIN is fine. Both conditions are detected on the first transform call, never in the constructor or `precompute()`, so a georeferencer used only for TPS or polynomials still works. The `...FallbackTPS` methods do not fall back in this case, because TPS cannot be fitted to such points either.
+**Rounding allowance (since 0.2.1).** A coordinate x is stored with an error of up to ε·|x|/2, so points that are collinear, coincident or on one conic in decimal are off by about ε·M after parsing (M the largest |coordinate|). All three methods treat deviations up to 4·ε·M as zero. Measured over thousands of rounded collinear point sets, rounding alone never exceeded 0.85·ε·M, so the factor 4 leaves a margin while accepting anything that deviates by more than a few ulps. The same rule makes the methods agree: before 0.2.1, eight points collinear in decimal at longitude 140 were rejected by TPS and polynomial order 2, yet slipped through polynomial order 1 and produced sliver triangles in the TIN.
+
+Delaunator returns no triangles for fewer than 3 points or for collinear/coincident points, and the TIN drops triangles that are degenerate up to rounding. Triangle-contains additionally rejects every candidate triangle that contains another control point, so a duplicated control point empties it even when the TIN is fine. Both conditions are detected on the first transform call, never in the constructor or `precompute()`, so a georeferencer used only for TPS or polynomials still works. The `...FallbackTPS` methods do not fall back in this case, because TPS cannot be fitted to such points either.
 
 ---
 

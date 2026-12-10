@@ -6,6 +6,64 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.2.1] — 2026-12-10
+
+Control points that are degenerate only up to the rounding of their coordinates were not
+handled consistently in 0.2.0. Example: eight points collinear in decimal at 0.001° steps
+near longitude 140, which are off the line by ~1e-14° once parsed (the Swift port's
+`near-collinear-lonlat` fixture). TPS and polynomial order 2 rejected them, but:
+
+- the TIN built sliver triangles from the rounding noise and returned wrong values without
+  an error — control point [140, 35] mapped to [-880, -248] instead of [100, 500], and
+  points off the line went to ~1e12;
+- the inverse TIN threw mathjs's untyped `Error: Cannot calculate inverse, determinant is zero`;
+- polynomial order 1 passed its rank check and sent y to ~1e10 away from the line.
+
+0.1.7 behaved the same for the TIN and polynomial order 1; this was not introduced by 0.2.0.
+For every other input the outputs of all methods are unchanged: all fixture datasets were
+compared against 0.2.0 value by value.
+
+### Fixed
+
+- **One criterion for "degenerate up to rounding".** A coordinate x is stored with an error of
+  up to ε·|x|/2, so a deviation of about ε·M (M the largest |coordinate|) is rounding, not
+  geometry. All degeneracy tests now treat deviations up to **4·ε·M** as zero. Over thousands of
+  rounded collinear point sets, rounding alone never exceeded 0.85·ε·M in any of the tests,
+  while configurations that deviate by more than a few ulps of their coordinates are still
+  accepted. For lon/lat at longitude 140 the boundary is about 1e-13°, roughly 10 nm.
+  - **TIN:** Delaunay triangles whose height is within that allowance in either CRS are dropped
+    (`GeometryLib.isTriangleDegenerate`, new). Both directions keep sharing one triangle list.
+    If none is left, the TIN methods throw `NoTrianglesError`; otherwise the remaining
+    triangles are used as usual. The dropped triangles are listed in the new diagnostic field
+    `georefTIN1DegenerateTriangles`.
+  - **Inverse TIN:** a zero determinant can no longer reach mathjs once degenerate triangles are
+    dropped. Should mathjs still fail to invert a triangle, the error is rethrown as
+    `SingularMatrixError` (method `'TIN'`) instead of the raw mathjs `Error`.
+  - **Polynomial:** the rank check's tolerance is now max(N·ε, 4·noise) × max|R_jj|, where noise
+    is one input ulp in the normalised coordinates (ε·max|x_k| / scale_k, largest over the two
+    axes). Order 1 now rejects the example above.
+  - **TPS:** the system is nonsingular exactly when the points are distinct and not all
+    collinear, so these are now tested directly: two points closer than 4·ε·M coincide, and
+    collinearity uses the order-1 polynomial check. The pivot check of 0.2.0 stays as a guard.
+    Testing the TPS matrix's pivots against the allowance would be inconsistent, because they
+    respond roughly quadratically to a deviation. TPS outputs are unchanged.
+
+- **Correction to the 0.2.0 notes.** They said that points collinear in decimal but not after
+  rounding "are a valid, if extremely ill-conditioned, configuration". That was only true of
+  polynomial order 1; TPS and order 2 already rejected them. All methods now reject them.
+
+### Added
+
+- `GeometryLib.isTriangleDegenerate(a, b, c)`.
+- `PointGeoreferencer#georefTIN1DegenerateTriangles` (diagnostic).
+
+### Not changed
+
+- Triangle-contains keeps its own absolute collinearity test (`< 1e-10` on the cross product).
+  Changing it would change triangle-contains results on existing data.
+
+---
+
 ## [0.2.0] — 2026-12-09
 
 Issues found while porting the library to Swift. **Polynomial outputs change** (see *Changed*),
@@ -48,7 +106,8 @@ input that worked before: they were verified byte-for-byte against 0.1.7 on all 
     with exactly 6 points at order 2.
   - The check detects rank deficiency as it exists after the inputs are rounded to doubles.
     Points that are collinear in decimal but not after rounding (e.g. a 0.001° step at
-    longitude 140) are a valid, if extremely ill-conditioned, configuration.
+    longitude 140) are a valid, if extremely ill-conditioned, configuration. *(Inaccurate:
+    see the correction under 0.2.1.)*
 
 ### Changed
 

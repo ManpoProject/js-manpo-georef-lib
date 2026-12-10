@@ -5,6 +5,8 @@
  *   …
  *   0.2.0: nearestTriangleInTIN, NoTrianglesError, SingularMatrixError rank
  *          checks, polynomial conditioning, exact dependency versions
+ *   0.2.1: degeneracy up to input rounding (sliver TIN triangles, polynomial
+ *          order 1, TPS)
  */
 
 import { GeometryLib, Crs } from './index.js'
@@ -749,6 +751,96 @@ console.log('══════════════════════�
   assertPointClose('P4: QR least squares a, b', solutions[0], [0.9, 2.15], 1e-13)
   assert('P4: A and rhs untouched', A[1][1] === 1 && A[3][1] === 3 && b[3] === 7.5)
   assert('P4: |diag(R)| = [2, √5]', Math.abs(Math.abs(diagR[0]) - 2) < 1e-15 && Math.abs(Math.abs(diagR[1]) - Math.sqrt(5)) < 1e-14)
+}
+
+console.log('\n══════════════════════════════════════════════════')
+console.log(' Tests: near-degenerate input within rounding (0.2.1)')
+console.log('══════════════════════════════════════════════════')
+
+// The `near-collinear-lonlat` dataset of the Swift port: collinear in decimal, but off the line
+// by ~1e-14° once parsed. 0.2.0 built sliver triangles from it (TIN returned [-880, -248] for a
+// control point that maps to [100, 500]), let the inverse TIN throw a raw mathjs Error, and let
+// polynomial order 1 through its rank check.
+const nearLine1 = [[140, 35], [140.001, 35.001], [140.002, 35.002], [140.003, 35.003], [140.004, 35.004], [140.005, 35.005], [140.006, 35.006], [140.007, 35.007]]
+const nearLine2 = [[100, 500], [110, 491], [120, 480], [130, 471], [140, 460], [150, 451], [160, 440], [170, 431]]
+
+// --- Test G1: GeometryLib.isTriangleDegenerate ---
+{
+  const off = 1e-9 // ≈ 3e4 ulps of 140: thin, but real geometry
+  for (const [label, tri, expected] of [
+    ['exactly collinear', [[0, 0], [1, 1], [2, 2]], true],
+    ['collinear only up to rounding (lon/lat)', [nearLine1[0], nearLine1[3], nearLine1[7]], true],
+    ['two coincident vertices', [[140.1, 35.2], [140.1, 35.2], [140.3, 35.1]], true],
+    ['all vertices coincident', [[5, 5], [5, 5], [5, 5]], true],
+    ['NaN coordinate', [[0, 0], [1, 0], [NaN, 1]], true],
+    ['thin but genuine (apex 1e-9° off the base)', [[140, 35], [140.002, 35], [140.001, 35 + off]], false],
+    ['ordinary triangle', [[140, 35], [140.01, 35], [140, 35.01]], false],
+    ['ordinary pixel triangle', [[0, 0], [4000, 0], [0, 3000]], false]
+  ]) {
+    assert(`G1: ${label} → ${expected}`, GeometryLib.isTriangleDegenerate(...tri) === expected)
+  }
+}
+
+// --- Test T1: the near-collinear dataset fails with typed errors everywhere ---
+{
+  const g = new PointGeoreferencer(nearLine1, nearLine2, Crs.Geographic, Crs.Simple)
+  assert('T1: precompute() does not throw', thrown(() => g.precompute()) === null)
+  assert('T1: every Delaunay triangle is dropped as degenerate',
+    g.georefTIN1Triangles.length === 0 && g.georefTIN1DegenerateTriangles.length > 0)
+  const isTIN = e => e.method === 'TIN' && e.actual === 8
+  assertThrows('T1: forward TIN', () => g.georefAffineWithTIN([140, 35]), NoTrianglesError, isTIN)
+  assertThrows('T1: inverse TIN (was a raw mathjs Error)', () => g.georefInverseAffineWithTIN([100, 500]), NoTrianglesError, isTIN)
+  assertThrows('T1: forward TIN + TPS fallback', () => g.georefAffineWithTINFallbackTPS([140, 35]), NoTrianglesError)
+  assertThrows('T1: inverse TIN + TPS fallback', () => g.georefInverseAffineWithTINFallbackTPS([100, 500]), NoTrianglesError)
+  assertThrows('T1: polynomial order 1 (slipped through in 0.2.0)', () => g.georefPolynomial([140, 35], 1), SingularMatrixError)
+  assertThrows('T1: polynomial order 2', () => g.georefPolynomial([140, 35], 2), SingularMatrixError)
+  assertThrows('T1: TPS', () => g.georefTPS([140, 35]), SingularMatrixError, e => /collinear/.test(e.message))
+  // the target points are not collinear, so the inverse fits are fine
+  assert('T1: inverse polynomial order 1 still fits', g.georefInversePolynomial([130, 471], 1).every(Number.isFinite))
+  assert('T1: inverse TPS still fits', g.georefInverseTPS([130, 471]).every(Number.isFinite))
+}
+
+// --- Test T2: slivers next to sound triangles are dropped, the rest of the TIN works ---
+{
+  const src = [...nearLine1, [140.002, 35.006]]
+  const f = ([x, y]) => [100 + 9000 * (x - 140) + 500 * (y - 35), 500 - 300 * (x - 140) - 8000 * (y - 35)]
+  const g = new PointGeoreferencer(src, src.map(f), Crs.Geographic, Crs.Simple)
+  g.precompute()
+  assert(`T2: some triangles dropped (${g.georefTIN1DegenerateTriangles.length}), some kept (${g.georefTIN1Triangles.length})`,
+    g.georefTIN1DegenerateTriangles.length > 0 && g.georefTIN1Triangles.length > 0)
+  assert('T2: no kept triangle is degenerate in either CRS', g.georefTIN1Triangles.every(t =>
+    !GeometryLib.isTriangleDegenerate(...t.map(i => src[i])) && !GeometryLib.isTriangleDegenerate(...t.map(i => f(src[i])))))
+  let fwd = 0; let inv = 0
+  for (const p of src) {
+    const r = g.georefAffineWithTIN(p); fwd = Math.max(fwd, Math.abs(r[0] - f(p)[0]), Math.abs(r[1] - f(p)[1]))
+    const q = g.georefInverseAffineWithTIN(f(p)); inv = Math.max(inv, Math.abs(q[0] - p[0]), Math.abs(q[1] - p[1]))
+  }
+  // an affine map is reproduced by any sound triangle; 0.2.0 missed control points by ~730 px here
+  assert(`T2: control points map forward exactly (worst ${fwd.toExponential(1)} px)`, fwd < 1e-6)
+  assert(`T2: and back (worst ${inv.toExponential(1)}°)`, inv < 1e-10)
+}
+
+// --- Test T3: thin but genuine configurations are still accepted ---
+{
+  const off = 1e-9 // ≈ 3e4 ulps at longitude 140
+  const src = nearLine1.map(([x, y], i) => i === 4 ? [x - off, y + off] : [x, y])
+  const g = new PointGeoreferencer(src, nearLine2, Crs.Geographic, Crs.Simple)
+  const e = thrown(() => { g.georefPolynomial([140.0035, 35.0035], 1); g.georefTPS([140.0035, 35.0035]) })
+  assert(`T3: polynomial order 1 and TPS fit a line with one point 1e-9° off${e ? ` (threw ${e.name}: ${e.message})` : ''}`, e === null)
+  const r = thrown(() => g.georefAffineWithTIN(src[4]))
+  assert('T3: TIN works', r === null)
+}
+
+// --- Test T4: TPS rejects points that coincide up to rounding ---
+{
+  const a = [[140.1, 35.2], [140.3, 35.1], [140.2, 35.4], [140.15, 35.25]]
+  const b = [[0, 0], [100, 10], [50, 120], [30, 40]]
+  const src = [...a, [140.1 + 2.842170943040401e-14, 35.2]] // one ulp of 140 away from point 0
+  const g = new PointGeoreferencer(src, [...b, [1, 1]], Crs.Simple, Crs.Simple)
+  assertThrows('T4: TPS with a point one ulp from another', () => g.georefTPS([140.2, 35.2]), SingularMatrixError,
+    e => /coincide/.test(e.message))
+  const ok = new PointGeoreferencer([...a, [140.1 + 1e-9, 35.2]], [...b, [1, 1]], Crs.Simple, Crs.Simple)
+  assert('T4: a point 1e-9 away is a genuine (if extreme) point', thrown(() => ok.georefTPS([140.2, 35.2])) === null)
 }
 
 console.log('\n══════════════════════════════════════════════════')

@@ -193,8 +193,8 @@ All error classes are exported from the package.
 | Error | Thrown by | When |
 |-------|-----------|------|
 | `InsufficientControlPointsError` | TPS, polynomial | Too few control points: TPS needs 3, polynomial orders 1/2/3 need 3/6/10. Properties `required`, `actual`. |
-| `SingularMatrixError` | TPS, polynomial | The control points are rank-deficient for the method, e.g. all collinear, or a duplicated point for TPS and higher polynomial orders. Property `method`. |
-| `NoTrianglesError` | TIN, triangle-contains and their `...FallbackTPS` variants | No usable triangle could be built: fewer than 3 points, all collinear or coincident, or (triangle-contains only) every candidate triangle contains another control point, as with a duplicated point. Properties `method` (`'TIN'` or `'TriangleContains'`), `actual`. Raised on the first transform call, not by the constructor or `precompute()`. |
+| `SingularMatrixError` | TPS, polynomial | The control points are rank-deficient for the method, e.g. all collinear, or a duplicated point for TPS and higher polynomial orders. Deviations within the rounding of the coordinates (about 4·ε·max\|coordinate\|) count as degenerate. Property `method`. |
+| `NoTrianglesError` | TIN, triangle-contains and their `...FallbackTPS` variants | No usable triangle could be built: fewer than 3 points, all collinear or coincident, or (triangle-contains only) every candidate triangle contains another control point, as with a duplicated point. TIN triangles that are degenerate up to the rounding of their coordinates are left out first. Properties `method` (`'TIN'` or `'TriangleContains'`), `actual`. Raised on the first transform call, not by the constructor or `precompute()`. |
 
 The `handle_exception` argument of the TIN methods is deprecated and has no effect (since 0.2.0).
 
