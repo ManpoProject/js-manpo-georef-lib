@@ -57,6 +57,50 @@ export class SingularMatrixError extends Error {
 }
 
 /**
+ * Thrown when a triangle-based transform (TIN or triangle-contains) has no
+ * triangles to work with: fewer than three control points, all of them
+ * collinear or coincident, or — for triangle-contains — every candidate
+ * triangle rejected (a duplicated control point is enough).
+ * @property {string} method  'TIN', 'TriangleContains' or the GeometryLib function name
+ * @property {number} actual  number of control points supplied
+ */
+export class NoTrianglesError extends Error {
+  constructor (method, actual) {
+    super(`${method}: no usable triangles could be built from ${actual} control points ` +
+      `(need at least 3 points that are not all collinear or coincident)`)
+    this.name = 'NoTrianglesError'
+    this.method = method
+    this.actual = actual
+  }
+}
+
+/**
+ * Relative tolerance used to declare a factorised system rank-deficient: a pivot
+ * (LU diagonal for TPS, R diagonal for the polynomial QR) is treated as zero when
+ * |pivot| <= max(rows, cols) * EPSILON * max|pivot|. This is the numpy/LAPACK
+ * `matrix_rank` default applied to the factor's diagonal. It is scale-independent,
+ * unlike mathjs's absolute 1e-15 zero test.
+ * @param {number[]} pivots diagonal of the triangular factor
+ * @param {number} dim max(rows, cols) of the system
+ * @returns {string|null} a description of the failing pivot, or null if the system is full rank
+ */
+function rankDeficiency (pivots, dim) {
+  let maxAbs = 0
+  for (let i = 0; i < pivots.length; i++) {
+    const a = Math.abs(pivots[i])
+    if (a > maxAbs) maxAbs = a
+  }
+  const tol = dim * Number.EPSILON * maxAbs
+  for (let i = 0; i < pivots.length; i++) {
+    // `!(a > tol)` also catches NaN
+    if (!(Math.abs(pivots[i]) > tol)) {
+      return `pivot ${i} is ${pivots[i]}, at or below tolerance ${tol}`
+    }
+  }
+  return null
+}
+
+/**
  * @summary Lightweight Map Projection Utilities
  * Allows converting geographic coordinates to a local flat metric Cartesian plane (UTM)
  * to avoid affine transformation distortions at high latitudes or over large areas.
@@ -422,26 +466,7 @@ export class GeometryLib {
    * @returns {number} the index of the triangle in the triangles' list of the TIN
    */
   static nearestTriangleInTIN (p, tin, crs) {
-    // 1. find the nearest point in TIN
-    const [nearest_index, nearest_point] = this.nearestPoint(p, this.pointsInTIN(tin), crs)
-    // 2. get the triangles related to the point
-    let tri = this.trianglesIncludeVertexIndexInTIN(nearest_index, tin)
-    // 3. calculate the center of the triangles
-    let dists = []
-    if (crs === Crs.Geographic) {
-      tri.forEach((t) => {
-        dists.push([t, this.geoDistance(p, this.triangleCentroid(this.trianglePointsInTIN(t, tin)))])
-      })
-    } else {
-      tri.forEach((t) => {
-        dists.push([t, this.simpleDistance(p, this.triangleCentroid(this.trianglePointsInTIN(t, tin)))])
-      })
-    }
-    // 4. find the nearest centroid
-    dists.sort((a, b) => {
-      return a[1] - b[1]
-    })
-    return dists[0][0]
+    return this.nearestTriangleIndex(p, this.trianglesInTIN(tin), this.pointsInTIN(tin), crs)
   }
 
   /**
@@ -453,6 +478,7 @@ export class GeometryLib {
    * @returns {number} the index of the triangle in the triangles' list
    */
   static nearestTriangleIndex (p, triangles, vertices, crs) {
+    if (triangles.length === 0) throw new NoTrianglesError('nearestTriangleIndex', vertices.length)
     // 1. find the nearest point in TIN
     const [nearest_index, nearest_point] = this.nearestPoint(p, vertices, crs)
     // 2. get the triangles related to the point
@@ -909,8 +935,10 @@ export class GeometryLib {
    *   inverse direction — an unflipped one is preferred over a flipped one. Omit it (the default) to
    *   accept whichever containing triangle is found first by centroid distance.
    * @returns {[number, boolean]} the index of the triangle to be used for transformation and the point is inside the triangle or not
+   * @throws {NoTrianglesError} if `triangles` is empty
    */
   static georefTriangleForPoint (triangles, points, centroids, p, crs, flippedIndices = null) {
+    if (triangles.length === 0) throw new NoTrianglesError('georefTriangleForPoint', points.length)
     // Compute distances to all centroids once (O(N), unavoidable)
     const geo = crs === Crs.Geographic
     const distArr = centroids.map((c, i) => [i, geo ? this.geoDistance(p, c) : this.simpleDistance(p, c)])
@@ -1074,6 +1102,72 @@ export class GeometryLib {
   static isTriangleContainsPoint (a, b, c, p) {
     return this.isPointInTriangle(a, b, c, p)
   }
+}
+
+/**
+ * Solve the least-squares problems min ‖A·c − b‖ for several right-hand sides by Householder QR,
+ * without column pivoting. Exported for the ports' cross-checks; not part of the stable API.
+ *
+ * The operation order is fixed (ports reproduce it bit for bit). For k = 0 … N−1:
+ *   - norm = √(Σ_{i=k}^{m−1} A[i][k]², summed in increasing i);
+ *   - if norm is 0, R_kk = 0 and the column is skipped (the caller's rank check rejects it);
+ *   - alpha = A[k][k] > 0 ? −norm : norm;  v = A[k…m−1][k] with v[0] −= alpha;
+ *     vtv = Σ v_i² (increasing i);
+ *   - for each column j = k+1 … N−1, then each right-hand side b:
+ *     f = 2·(Σ_i v_i·col_i) / vtv, then col_i −= f·v_i for i = k … m−1 (increasing i);
+ *   - R_kk = alpha.
+ * Back-substitution for i = N−1 … 0: s = q_i; s −= R_ij·c_j for j = i+1 … N−1 (one subtraction at a
+ * time, increasing j); c_i = s / R_ii.
+ * No fused multiply-add anywhere: every product is rounded before it is added.
+ * If some R_ii is 0 the solution is not meaningful; the caller must check `diagR` first.
+ *
+ * @param {number[][]} A m×N design matrix with m ≥ N (not modified)
+ * @param {number[][]} rhs right-hand sides, each of length m (not modified)
+ * @returns {{solutions: number[][], diagR: number[]}} one solution per right-hand side, and diag(R)
+ */
+export function householderLeastSquares (A, rhs) {
+  const m = A.length
+  const N = A[0].length
+  const R = A.map(row => row.slice())
+  const B = rhs.map(b => b.slice())
+  const diagR = new Array(N).fill(0)
+  for (let k = 0; k < N; k++) {
+    let sq = 0
+    for (let i = k; i < m; i++) sq += R[i][k] * R[i][k]
+    const norm = Math.sqrt(sq)
+    if (norm === 0) { diagR[k] = 0; continue }
+    const alpha = R[k][k] > 0 ? -norm : norm
+    const v = new Array(m - k)
+    for (let i = k; i < m; i++) v[i - k] = R[i][k]
+    v[0] -= alpha
+    let vtv = 0
+    for (let i = 0; i < v.length; i++) vtv += v[i] * v[i]
+    for (let j = k + 1; j < N; j++) {
+      let dot = 0
+      for (let i = k; i < m; i++) dot += v[i - k] * R[i][j]
+      const f = 2 * dot / vtv
+      for (let i = k; i < m; i++) R[i][j] -= f * v[i - k]
+    }
+    for (const b of B) {
+      let dot = 0
+      for (let i = k; i < m; i++) dot += v[i - k] * b[i]
+      const f = 2 * dot / vtv
+      for (let i = k; i < m; i++) b[i] -= f * v[i - k]
+    }
+    R[k][k] = alpha
+    for (let i = k + 1; i < m; i++) R[i][k] = 0
+    diagR[k] = alpha
+  }
+  const solutions = B.map(b => {
+    const c = new Array(N).fill(0)
+    for (let i = N - 1; i >= 0; i--) {
+      let s = b[i]
+      for (let j = i + 1; j < N; j++) s -= R[i][j] * c[j]
+      c[i] = s / R[i][i]
+    }
+    return c
+  })
+  return { solutions, diagR }
 }
 
 export class PointGeoreferencer {
@@ -1307,34 +1401,78 @@ export class PointGeoreferencer {
 
   // --- PRIVATE CALCULATION & APPLY METHODS (No changes here) ---
 
+  /**
+   * @private
+   * Least-squares fit of a polynomial of the given order mapping `sourcePoints` to `targetPoints`.
+   *
+   * Since 0.2.0 the source coordinates are normalised before the design matrix is built, and the
+   * system is solved by Householder QR on the design matrix itself rather than by LU on the normal
+   * equations AᵀA (which squares the condition number). The exact sequence of operations is part of
+   * the contract, so that the Python and Swift ports can reproduce it bit for bit:
+   *
+   * 1. Per axis k ∈ {x, y}: `center[k]` = (left-to-right sum of the source values) / n;
+   *    `scale[k]` = max |value − center[k]|, replaced by 1 when it is 0 (the rank check in step 4
+   *    then reports the degenerate axis).
+   * 2. Each source point becomes u = (sx − center[0]) / scale[0], v = (sy − center[1]) / scale[1],
+   *    and its design row is the usual monomial vector of (u, v) (see {@link PointGeoreferencer#_polynomialTerms}).
+   * 3. {@link householderLeastSquares} solves A·c ≈ bx and A·c ≈ by together.
+   * 4. If any |R_kk| ≤ max(m, N)·ε·max|R_jj| the fit throws `SingularMatrixError`.
+   *
+   * @returns {{x: number[], y: number[], center: number[], scale: number[]}} coefficients in the
+   *   normalised coordinates, plus the normalisation that {@link PointGeoreferencer#_applyPolynomial} must apply
+   * @throws {InsufficientControlPointsError} if there are too few points for the order
+   * @throws {SingularMatrixError} if the design matrix is rank-deficient
+   */
   _calculatePolynomialCoefficients (sourcePoints, targetPoints, order) {
     const n = sourcePoints.length;
     const requiredPoints = { 1: 3, 2: 6, 3: 10 };
+    if (requiredPoints[order] === undefined) {
+      throw new RangeError(`_calculatePolynomialCoefficients: unsupported polynomial order ${order} (must be 1, 2, or 3)`)
+    }
 
     if (n < requiredPoints[order]) {
       throw new InsufficientControlPointsError(requiredPoints[order], n, `Polynomial(order=${order})`)
     }
 
-    const A = [];
+    // 1. normalisation
+    const center = [0, 0];
+    const scale = [0, 0];
+    for (let k = 0; k < 2; k++) {
+      let sum = 0;
+      for (let i = 0; i < n; i++) sum += sourcePoints[i][k];
+      center[k] = sum / n;
+      let maxDev = 0;
+      for (let i = 0; i < n; i++) {
+        const d = Math.abs(sourcePoints[i][k] - center[k]);
+        if (d > maxDev) maxDev = d;
+      }
+      scale[k] = maxDev > 0 ? maxDev : 1;
+    }
+
+    // 2. design matrix in normalised coordinates
+    const A = sourcePoints.map(([sx, sy]) =>
+      this._polynomialTerms((sx - center[0]) / scale[0], (sy - center[1]) / scale[1], order));
     const bx = targetPoints.map(p => p[0]);
     const by = targetPoints.map(p => p[1]);
 
-    for (const [sx, sy] of sourcePoints) {
-      if (order === 1) A.push([1, sx, sy]);
-      else if (order === 2) A.push([1, sx, sy, sx * sy, sx * sx, sy * sy]);
-      else if (order === 3) A.push([1, sx, sy, sx * sy, sx * sx, sy * sy, sx * sx * sy, sx * sy * sy, sx * sx * sx, sy * sy * sy]);
+    // 3–4. QR solve with rank check
+    const { solutions, diagR } = householderLeastSquares(A, [bx, by]);
+    const deficiency = rankDeficiency(diagR, Math.max(n, A[0].length));
+    if (deficiency !== null) {
+      throw new SingularMatrixError(`Polynomial(order=${order})`, deficiency)
     }
+    return { x: solutions[0], y: solutions[1], center, scale };
+  }
 
-    try {
-      const AT = transpose(A);
-      const ATA = multiply(AT, A);
-      const ATbx = multiply(AT, bx);
-      const ATby = multiply(AT, by);
-      const lupATA = lup(ATA)
-      return { x: lusolve(lupATA, ATbx).toArray().flat(), y: lusolve(lupATA, ATby).toArray().flat() };
-    } catch (e) {
-      throw new SingularMatrixError(`Polynomial(order=${order})`, e.message)
-    }
+  /**
+   * @private
+   * Monomial vector of a polynomial transform, in the order used by the coefficients.
+   */
+  _polynomialTerms (x, y, order) {
+    if (order === 1) return [1, x, y];
+    if (order === 2) return [1, x, y, x * y, x * x, y * y];
+    if (order === 3) return [1, x, y, x * y, x * x, y * y, x * x * y, x * y * y, x * x * x, y * y * y];
+    throw new RangeError(`_applyPolynomial: unsupported polynomial order ${order} (must be 1, 2, or 3)`)
   }
 
   _calculateTPSCoefficients (sourcePoints, targetPoints) {
@@ -1351,12 +1489,67 @@ export class PointGeoreferencer {
     const yx = [...targetPoints.map(p => p[0]), 0, 0, 0];
     const yy = [...targetPoints.map(p => p[1]), 0, 0, 0];
 
+    // mathjs treats |x| <= 1e-15 as zero and, with a zero right-hand side, silently "chooses 0" for a
+    // singular row instead of throwing, so rank deficiency is checked explicitly first.
+    const deficiency = this._tpsRankDeficiency(sourcePoints)
+    if (deficiency !== null) throw new SingularMatrixError('TPS', deficiency)
+
     try {
       const lupM = lup(M)
       return { x: lusolve(lupM, yx).toArray().flat(), y: lusolve(lupM, yy).toArray().flat() };
     } catch (e) {
       throw new SingularMatrixError('TPS', e.message)
     }
+  }
+
+  /**
+   * @private
+   * Rank check for the TPS system, run on a normalised copy of the source points.
+   *
+   * The TPS matrix [[K, P], [Pᵀ, 0]] mixes blocks of very different magnitude (kernel entries grow
+   * like s²·log s² with the point spread s, the affine block holds 1 and the raw coordinates), so
+   * no pivot tolerance on the raw matrix is scale-independent. The rank of the system is unchanged
+   * by translating the points and scaling them uniformly, so the check runs on points centred on
+   * their mean and divided by their largest |deviation| over both axes, where the blocks are of
+   * comparable size. The solve itself still uses the original matrix, so TPS outputs are unchanged.
+   *
+   * Exact procedure (for ports): center[k] = (left-to-right sum of p[k]) / n; scale = max over all
+   * points and both axes of |p[k] − center[k]| (1 if that is 0); q = (p − center) / scale per axis;
+   * build M from q exactly as {@link PointGeoreferencer#_calculateTPSCoefficients} does; factorise
+   * it with mathjs `lup`; pass diag(U) to `rankDeficiency` with dimension n + 3.
+   *
+   * @param {number[][]} sourcePoints
+   * @returns {string|null} a description of the failing pivot, or null if the system is full rank
+   */
+  _tpsRankDeficiency (sourcePoints) {
+    const n = sourcePoints.length
+    const center = [0, 0]
+    for (let k = 0; k < 2; k++) {
+      let sum = 0
+      for (let i = 0; i < n; i++) sum += sourcePoints[i][k]
+      center[k] = sum / n
+    }
+    let scale = 0
+    for (let i = 0; i < n; i++) {
+      for (let k = 0; k < 2; k++) {
+        const d = Math.abs(sourcePoints[i][k] - center[k])
+        if (d > scale) scale = d
+      }
+    }
+    if (!(scale > 0)) scale = 1
+    const q = sourcePoints.map(([x, y]) => [(x - center[0]) / scale, (y - center[1]) / scale])
+
+    const P = q.map(([x, y]) => [1, x, y])
+    const K = this._makeTPSKernelMatrix(q)
+    const M = [...K.map((row, i) => [...row, ...P[i]]), ...transpose(P).map(row => [...row, 0, 0, 0])]
+    let U
+    try {
+      U = lup(M).U
+    } catch (e) {
+      return e.message
+    }
+    if (!Array.isArray(U)) U = U.toArray()
+    return rankDeficiency(U.map((row, i) => row[i]), M.length)
   }
 
   _makeTPSKernelMatrix (points) {
@@ -1375,12 +1568,15 @@ export class PointGeoreferencer {
   }
 
   _applyPolynomial (coords, order, coeffs) {
-    const [x, y] = coords;
-    let vec;
-    if (order === 1) vec = [1, x, y];
-    else if (order === 2) vec = [1, x, y, x * y, x * x, y * y];
-    else if (order === 3) vec = [1, x, y, x * y, x * x, y * y, x * x * y, x * y * y, x * x * x, y * y * y];
-    else throw new RangeError(`_applyPolynomial: unsupported polynomial order ${order} (must be 1, 2, or 3)`)
+    let [x, y] = coords;
+    // Coefficients from 0.2.0 on are fitted in normalised coordinates. Coefficients without a
+    // normalisation (e.g. supplied through the constructor's `params` from an older version)
+    // are applied to the raw coordinates as before.
+    if (coeffs.center !== undefined && coeffs.scale !== undefined) {
+      x = (x - coeffs.center[0]) / coeffs.scale[0];
+      y = (y - coeffs.center[1]) / coeffs.scale[1];
+    }
+    const vec = this._polynomialTerms(x, y, order);
 
     return [multiply(transpose(coeffs.x), vec), multiply(transpose(coeffs.y), vec)];
   }
@@ -1412,6 +1608,7 @@ export class PointGeoreferencer {
    * @param {number[][]|number[]} pt the coordinates to be transformed, e.g., [[lon, lat], ...] or [lon, lat]
    * @param {object|null} [extra=null] extra parameters
    * @returns {number[][]|number[]} the transformed coordinates, e.g., [[x, y], ...] or [x, y]
+   * @throws {NoTrianglesError} if no triangle-contains triangle could be built from the control points
    */
   georefAffineWithTriangleContains (pt, extra = null) {
     if (this.params.tinOnly === true) {
@@ -1421,6 +1618,7 @@ export class PointGeoreferencer {
     if (pt === undefined || pt === null) {
       return null
     }
+    if (this.georefTriangles1.length === 0) throw new NoTrianglesError('TriangleContains', this.ctrlPts1.length)
     return this._batchOrSingle(pt, extra, (p, e) => {
       const [triIdx, inside] = GeometryLib.georefTriangleForPoint(this.georefTriangles1, this.ctrlPts1, this.georefTriangles1Centroids, p, this.crs1)
       const params = this.triangles1AffineParams[triIdx]
@@ -1434,6 +1632,7 @@ export class PointGeoreferencer {
    * @param {number[][]|number[]} pt the coordinates to be transformed, e.g., [[lon, lat], ...] or [lon, lat]
    * @param {object|null} [extra=null] extra parameters
    * @returns {number[][]|number[]} the transformed coordinates, e.g., [[x, y], ...] or [x, y]
+   * @throws {NoTrianglesError} if no triangle-contains triangle could be built from the control points
    */
   georefInverseAffineWithTriangleContains (pt, extra = null) {
     if (this.params.tinOnly === true) {
@@ -1443,6 +1642,7 @@ export class PointGeoreferencer {
     if (pt === undefined || pt === null) {
       return null
     }
+    if (this.georefTriangles2.length === 0) throw new NoTrianglesError('TriangleContains', this.ctrlPts2.length)
     return this._batchOrSingle(pt, extra, (p, e) => {
       const [triIdx, inside] = GeometryLib.georefTriangleForPoint(this.georefTriangles2, this.ctrlPts2, this.georefTriangles2Centroids, p, this.crs2)
       const params = this.triangles2AffineParams[triIdx]
@@ -1458,36 +1658,31 @@ export class PointGeoreferencer {
    *   On return, `extra.inside` is `true` if the point is inside the TIN, `false` if extrapolated.
    *   `extra.flippedTriangle` is `true` if the chosen triangle has an orientation flip between the two CRS
    *   (i.e., the affine mapping is a reflection). The result is still geometrically correct.
-   * @param {boolean} [handle_exception=true] if true, fall back to the nearest triangle when no TIN triangle contains the point
+   * @param {boolean} [handle_exception=true] **Deprecated, has no effect.** Accepted for backward
+   *   compatibility only. It used to guard a branch for a triangle without affine parameters, which
+   *   cannot occur: every TIN triangle has parameters, and an empty TIN throws `NoTrianglesError`.
    * @returns {number[][]|number[]} the transformed coordinates, e.g., [[x, y], ...] or [x, y]
+   * @throws {NoTrianglesError} if the control points produce no TIN triangle
+   *   (fewer than 3 points, or all collinear or coincident)
    */
   georefAffineWithTIN (pt, extra = null, handle_exception = true) {
     this._computeForwardTIN()
     if (pt === undefined || pt === null) {
       return null
     }
+    if (this.georefTIN1Triangles.length === 0) throw new NoTrianglesError('TIN', this.ctrlPts1.length)
     return this._batchOrSingle(pt, extra, (p, e) => {
-      let [triIdx, inside] = GeometryLib.georefTriangleForPoint(this.georefTIN1Triangles, this.georefTIN1Vertices, this.georefTIN1Centroids, p, this.crs1)
+      const [triIdx, inside] = GeometryLib.georefTriangleForPoint(this.georefTIN1Triangles, this.georefTIN1Vertices, this.georefTIN1Centroids, p, this.crs1)
       const params = this.tin1AffineParams[triIdx]
-      if (params === undefined || params === null) {
-        // exception: irregular triangle almost in the same line
-        // fall down to the affine with triangle contains the point
-        if (handle_exception) {
-          return this.georefAffineWithTriangleContains(p, e)
-        } else {
-          if (e !== null) { e.inside = false; e.flippedTriangle = false; e.orientationOutlier = false; }
-          return null
-        }
-      } else {
-        if (e !== null) {
-          e.inside = inside
-          e.flippedTriangle = inside && this.georefTIN1FlippedIndices !== null && this.georefTIN1FlippedIndices.has(triIdx)
-          e.orientationOutlier = inside && this.georefTIN1OrientationOutliers !== null && this.georefTIN1OrientationOutliers !== undefined && this.georefTIN1OrientationOutliers.has(triIdx)
-        }
-        return GeometryLib.affineTransformPoint(p, params)
+      if (e !== null) {
+        e.inside = inside
+        e.flippedTriangle = inside && this.georefTIN1FlippedIndices !== null && this.georefTIN1FlippedIndices.has(triIdx)
+        e.orientationOutlier = inside && this.georefTIN1OrientationOutliers !== null && this.georefTIN1OrientationOutliers !== undefined && this.georefTIN1OrientationOutliers.has(triIdx)
       }
+      return GeometryLib.affineTransformPoint(p, params)
     })
   }
+
 
   /**
    * @summary geo-reference from coordinate system 1 to coordinate system 2 with affine transform based on TIN,
@@ -1511,10 +1706,10 @@ export class PointGeoreferencer {
    *   On return, `extra.inside` and `extra.flippedTriangle` are as in {@link PointGeoreferencer#georefAffineWithTIN},
    *   and `extra.usedFallbackTPS` is `true` if TPS produced the result. For a batch input each is an array
    *   parallel to `pt`.
-   * @param {boolean} [handle_exception=false] passed through to {@link PointGeoreferencer#georefAffineWithTIN}.
-   *   Defaults to `false` so that a degenerate triangle falls through to TPS rather than to the
-   *   nearest-containing-triangle affine.
+   * @param {boolean} [handle_exception=false] **Deprecated, has no effect** (see {@link PointGeoreferencer#georefAffineWithTIN}).
    * @returns {number[][]|number[]} the transformed coordinates, e.g., [[x, y], ...] or [x, y]
+   * @throws {NoTrianglesError} if the control points produce no TIN triangle (TPS is not tried: it
+   *   cannot be fitted to such points either)
    * @throws {InsufficientControlPointsError|SingularMatrixError} if the fallback is needed but TPS cannot be fitted
    */
   georefAffineWithTINFallbackTPS (pt, extra = null, handle_exception = false) {
@@ -1542,38 +1737,33 @@ export class PointGeoreferencer {
    * @param {object|null} [extra=null] extra output object.
    *   On return, `extra.inside` is `true` if the point is inside the TIN, `false` if extrapolated.
    *   `extra.flippedTriangle` is `true` if the chosen triangle has an orientation flip between the two CRS.
-   * @param {boolean} [handle_exception=true] if true, fall back to the nearest triangle when no TIN triangle contains the point
+   * @param {boolean} [handle_exception=true] **Deprecated, has no effect.** Accepted for backward
+   *   compatibility only. It used to guard a branch for a triangle without affine parameters, which
+   *   cannot occur: every TIN triangle has parameters, and an empty TIN throws `NoTrianglesError`.
    * @returns {number[][]|number[]} the transformed coordinates, e.g., [[x, y], ...] or [x, y]
+   * @throws {NoTrianglesError} if the control points produce no TIN triangle
+   *   (fewer than 3 points, or all collinear or coincident)
    */
   georefInverseAffineWithTIN (pt, extra = null, handle_exception = true) {
     this._computeInverseTIN()
     if (pt === undefined || pt === null) {
       return null
     }
+    if (this.georefTIN2Triangles.length === 0) throw new NoTrianglesError('TIN', this.ctrlPts2.length)
     return this._batchOrSingle(pt, extra, (p, e) => {
       // The flipped set is supplied here (and not in the forward direction)
       // because this search runs over the TIN's image, which can fold.
-      let [triIdx, inside] = GeometryLib.georefTriangleForPoint(this.georefTIN2Triangles, this.georefTIN2Vertices, this.georefTIN2Centroids, p, this.crs2, this.georefTIN2FlippedIndices)
+      const [triIdx, inside] = GeometryLib.georefTriangleForPoint(this.georefTIN2Triangles, this.georefTIN2Vertices, this.georefTIN2Centroids, p, this.crs2, this.georefTIN2FlippedIndices)
       const params = this.tin2AffineParams[triIdx]
-      if (params === undefined || params === null) {
-        // exception: irregular triangle almost in the same line
-        // fall down to the affine with triangle contains the point
-        if (handle_exception) {
-          return this.georefInverseAffineWithTriangleContains(p, e)
-        } else {
-          if (e !== null) { e.inside = false; e.flippedTriangle = false; e.orientationOutlier = false; }
-          return null
-        }
-      } else {
-        if (e !== null) {
-          e.inside = inside
-          e.flippedTriangle = inside && this.georefTIN2FlippedIndices !== null && this.georefTIN2FlippedIndices.has(triIdx)
-          e.orientationOutlier = inside && this.georefTIN2OrientationOutliers !== null && this.georefTIN2OrientationOutliers !== undefined && this.georefTIN2OrientationOutliers.has(triIdx)
-        }
-        return GeometryLib.affineTransformPoint(p, params)
+      if (e !== null) {
+        e.inside = inside
+        e.flippedTriangle = inside && this.georefTIN2FlippedIndices !== null && this.georefTIN2FlippedIndices.has(triIdx)
+        e.orientationOutlier = inside && this.georefTIN2OrientationOutliers !== null && this.georefTIN2OrientationOutliers !== undefined && this.georefTIN2OrientationOutliers.has(triIdx)
       }
+      return GeometryLib.affineTransformPoint(p, params)
     })
   }
+
 
   /**
    * @summary geo-reference from coordinate system 2 to coordinate system 1 with affine transform based on TIN,
@@ -1586,10 +1776,10 @@ export class PointGeoreferencer {
    *   On return, `extra.inside` and `extra.flippedTriangle` are as in {@link PointGeoreferencer#georefInverseAffineWithTIN},
    *   and `extra.usedFallbackTPS` is `true` if inverse TPS produced the result. For a batch input each is an array
    *   parallel to `pt`.
-   * @param {boolean} [handle_exception=false] passed through to {@link PointGeoreferencer#georefInverseAffineWithTIN}.
-   *   Defaults to `false` so that a degenerate triangle falls through to TPS rather than to the
-   *   nearest-containing-triangle affine.
+   * @param {boolean} [handle_exception=false] **Deprecated, has no effect** (see {@link PointGeoreferencer#georefInverseAffineWithTIN}).
    * @returns {number[][]|number[]} the transformed coordinates, e.g., [[x, y], ...] or [x, y]
+   * @throws {NoTrianglesError} if the control points produce no TIN triangle (TPS is not tried: it
+   *   cannot be fitted to such points either)
    * @throws {InsufficientControlPointsError|SingularMatrixError} if the fallback is needed but TPS cannot be fitted
    */
   georefInverseAffineWithTINFallbackTPS (pt, extra = null, handle_exception = false) {

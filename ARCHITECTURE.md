@@ -71,7 +71,11 @@ Imagine pegging down a flexible rubber sheet strictly at the control points—th
 The core math uses the separation difference `r` between coordinates to build an evaluated Kernel matrix:
 $$K(r) = r^2 \ln(r^2)$$ 
 
-The algorithm bridges the symmetric block matrix with `mathjs` integration. The library depends on JS LU-Factorization (`math.lsolve` and matrix manipulation) to parse coefficients cleanly for interpolation rendering.
+The block system $\begin{bmatrix}K & P\\ P^T & 0\end{bmatrix}$ is solved with `mathjs`'s `lup`/`lusolve`.
+
+#### Singularity check
+
+mathjs treats any |x| ≤ 1e-15 as zero, and with a zero right-hand side `lusolve` silently picks 0 for a singular row instead of throwing, so collinear control points used to produce a degenerate fit. Before solving, the library therefore checks the rank explicitly. The raw TPS matrix mixes blocks of very different magnitude: kernel entries grow like s²·log s² with the point spread s, while the affine block holds 1 and the raw coordinates. No pivot tolerance on it is scale-independent. The rank is unchanged by translating the points and scaling them uniformly, so the check factorises a copy built from the points centred on their mean and divided by their largest deviation over both axes. A pivot of that LU is treated as zero when |pivot| ≤ N·ε·max|pivot| (N = n + 3), the numpy/LAPACK `matrix_rank` default. On failure `SingularMatrixError` is thrown. The solve itself still uses the original system, so TPS results are those of earlier versions.
 
 ---
 
@@ -80,8 +84,30 @@ The algorithm bridges the symmetric block matrix with `mathjs` integration. The 
 Under standard `georefPolynomial`, the system maps the $N$-th degree regression logic (Orders 1, 2, or 3).
 Unlike TPS constraints which enforce 100% precision onto the control points, polynomials perform generalized surface regression.
 
-- Using matrices parsed by `mathjs`, variables are bundled into least-squares parameterizations. 
 - While polynomial logic struggles at localized fidelity on complex maps with heavily skewed edges, it is extremely resource-light to translate due to the simplicity of polynomial geometry scaling variables. 
+
+### Conditioning (since 0.2.0)
+
+Monomials of raw longitude/latitude (≈ 140, 35) are nearly linearly dependent: a third-order design matrix contains columns like x³ ≈ 2.7·10⁶ next to the constant 1. Up to 0.1.7 the library solved the normal equations AᵀA, which squares that condition number, and forward order 2 and 3 fits on geographic inputs were dominated by rounding error. JavaScript and Python disagreed by up to ~100%.
+
+The fit now proceeds in two steps:
+
+1. **Normalisation.** Each source axis is centred on its mean and divided by its largest absolute deviation, so the normalised coordinates lie in [−1, 1]. The centre and scale are stored with the coefficients (`{x, y, center, scale}`) and applied again in `_applyPolynomial`. Coefficients without them, from older versions, are applied to raw coordinates.
+2. **Householder QR** (`householderLeastSquares`, plain JavaScript) on the design matrix itself, not on AᵀA. The diagonal of R doubles as the rank check: if any |R_kk| ≤ max(m, N)·ε·max|R_jj|, `SingularMatrixError` is thrown.
+
+The exact operation order of both steps is documented in `index.js`, because the Python and Swift ports reproduce it bit for bit.
+
+---
+
+## Errors for degenerate input
+
+| Situation | Error |
+|-----------|-------|
+| Fewer points than TPS (3) or polynomial order 1/2/3 (3/6/10) needs | `InsufficientControlPointsError` |
+| Rank-deficient TPS or polynomial system (collinear points, duplicates) | `SingularMatrixError` |
+| No usable triangle for TIN or triangle-contains | `NoTrianglesError` |
+
+Delaunator returns no triangles for fewer than 3 points or for collinear/coincident points. Triangle-contains additionally rejects every candidate triangle that contains another control point, so a duplicated control point empties it even when the TIN is fine. Both conditions are detected on the first transform call, never in the constructor or `precompute()`, so a georeferencer used only for TPS or polynomials still works. The `...FallbackTPS` methods do not fall back in this case, because TPS cannot be fitted to such points either.
 
 ---
 

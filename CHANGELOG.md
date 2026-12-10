@@ -6,6 +6,90 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.2.0] — 2026-12-09
+
+Issues found while porting the library to Swift. **Polynomial outputs change** (see *Changed*),
+and several inputs that used to crash with a `TypeError`, or silently return a degenerate fit,
+now throw a meaningful error. TPS, TIN and triangle-contains results are unchanged for every
+input that worked before: they were verified byte-for-byte against 0.1.7 on all fixture datasets.
+
+### Fixed
+
+- **`GeometryLib.nearestTriangleInTIN` always threw a `TypeError`.** It passed the
+  `[index, triangle]` pairs from `trianglesIncludeVertexIndexInTIN` straight to
+  `trianglePointsInTIN`. It now delegates to `nearestTriangleIndex(p, trianglesInTIN(tin),
+  pointsInTIN(tin), crs)` and returns the triangle index, as documented.
+
+- **Empty triangulations no longer crash with a `TypeError`.** With fewer than 3 control points,
+  all of them collinear or coincident, or a triangle-contains set that comes out empty (a
+  duplicated control point is enough), `georefTriangleForPoint` read `distArr[0]` of an empty
+  array. Every TIN, TIN-with-TPS-fallback and triangle-contains method now throws the new
+  **`NoTrianglesError`** instead (`method` is `'TIN'` or `'TriangleContains'`, `actual` is the
+  number of control points). The error is raised on the first transform call, not by the
+  constructor or `precompute()`, so a georeferencer that only uses TPS or polynomials is
+  unaffected. The `...FallbackTPS` methods do not try TPS in this case, because TPS cannot be
+  fitted to such points either. `GeometryLib.georefTriangleForPoint`, `nearestTriangleIndex` and
+  `nearestTriangleInTIN` throw `NoTrianglesError` for an empty triangle list.
+
+- **Singular systems are now reported as `SingularMatrixError`.** mathjs treats |x| ≤ 1e-15 as
+  zero, and with a zero right-hand side `lusolve` silently "chooses 0" for a singular row instead
+  of throwing. For example, TPS on the collinear points (0,0), (1,1), (2,2), (3,3) returned the
+  degenerate fit (x, y) → (10x, 10x). Both fits now check rank explicitly: a pivot is treated as
+  zero when |pivot| ≤ N·ε·max|pivot|, with N = max(rows, cols) and ε = 2⁻⁵² (the numpy/LAPACK
+  `matrix_rank` default).
+  - *TPS:* the check runs on an LU of the TPS system built from the source points centred on
+    their mean and divided by their largest deviation over both axes. The raw system mixes
+    blocks whose magnitudes differ by s²·log s², so no tolerance on it is scale-independent:
+    valid configurations spread over 10⁶ units would have been rejected. The solve itself still
+    uses the original system, so TPS outputs are unchanged. The extra factorisation roughly
+    doubles the one-off cost of fitting TPS.
+  - *Polynomial:* the check runs on the diagonal of R from the QR factorisation (see below).
+    This newly rejects rank-deficient inputs that used to "fit", e.g. a duplicated source point
+    with exactly 6 points at order 2.
+  - The check detects rank deficiency as it exists after the inputs are rounded to doubles.
+    Points that are collinear in decimal but not after rounding (e.g. a 0.001° step at
+    longitude 140) are a valid, if extremely ill-conditioned, configuration.
+
+### Changed
+
+- **Polynomial fits are now well conditioned — results change.** 0.1.7 solved the normal
+  equations AᵀA of monomials of the raw coordinates. On lon/lat (≈ 140, 35) order 2 and 3 were
+  close to the limit of double precision: against an exact rational least-squares solution,
+  forward results were off by up to 1.5e-3 (order 2) and 1.2 (order 3) times the target range on
+  the sample data, and by up to 82× on the Swift port's fixtures. JavaScript and Python
+  disagreed by up to ~100%. Now each source axis is centred on its mean and divided by its
+  largest absolute deviation, and the least-squares problem is solved by Householder QR on the
+  design matrix. All fixture datasets agree with the exact solution to ≤ 1e-9 relative.
+  - Order 1 and the inverse direction (pixel inputs) move only at the 1e-7 to 1e-12 level; forward
+    orders 2 and 3 on geographic inputs change substantially, towards the correct answer.
+  - Fitted coefficients (`params.forward.poly[order]`, `params.inverse.poly[order]`) now also carry
+    `center` and `scale`, and are expressed in the normalised coordinates. Coefficients without
+    them, e.g. passed through the constructor's `params` from an older version, are still
+    applied to the raw coordinates as before.
+  - The exact operation order of the normalisation and of `householderLeastSquares` is documented
+    in `index.js`, so the Python and Swift ports can reproduce it bit for bit.
+
+- **Dependencies pinned to exact versions** for reproducible numbers: `delaunator` 5.0.1,
+  `mathjs` 15.2.0, `geographiclib-geodesic` 2.1.1, and `robust-predicates` 3.0.2 (delaunator's
+  predicate library, now a direct dependency so that npm resolves the pinned version for it).
+  These are the versions the lockfile already used. With caret ranges a fresh install picked up
+  mathjs 15.3.0 (`lup` switched from `equalScalar` to `isZero`) and geographiclib-geodesic 2.2.0
+  (one branch of `Inverse` changed).
+
+### Added
+
+- `NoTrianglesError` (exported).
+- `householderLeastSquares(A, rhs)` (exported for the ports' cross-checks; not part of the stable API).
+
+### Deprecated
+
+- The `handle_exception` argument of `georefAffineWithTIN`, `georefInverseAffineWithTIN` and their
+  `...FallbackTPS` variants. Its only branch (a TIN triangle without affine parameters) could
+  never run: every TIN triangle has parameters, and an empty TIN now throws `NoTrianglesError`.
+  The argument is still accepted and ignored; the dead branch was removed.
+
+---
+
 ## [0.1.7] — 2026-09-10
 
 ### Security

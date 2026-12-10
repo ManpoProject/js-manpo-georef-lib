@@ -1,6 +1,6 @@
 {
   "name": "manpo-georeflib",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "description": "JavaScript Library for the georeferencing functions",
   "main": "index.js",
   "module": "index.js",
@@ -37,11 +37,12 @@
   },
   "homepage": "https://github.com/ManpoProject/js-manpo-georef-lib#readme",
   "dependencies": {
-    "delaunator": "^5.0.1",
+    "delaunator": "5.0.1",
     "enumify": "^2.0.0",
-    "geographiclib-geodesic": "^2.1.1",
+    "geographiclib-geodesic": "2.1.1",
     "lodash": "^4.17.21",
-    "mathjs": "^15.2.0"
+    "mathjs": "15.2.0",
+    "robust-predicates": "3.0.2"
   },
   "devDependencies": {
     "@babel/core": "^7.28.0",
